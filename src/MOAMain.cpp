@@ -30,6 +30,7 @@ struct MOA
     bool enableLearnOnLogin;
     bool enableAccountCache;
     bool skipBotsOnLogin;
+    uint32 unlockSpell;   // AaH: 0 = off; a character knowing this spell gets account mounts from riding 75
 };
 
 MOA moa;
@@ -93,6 +94,12 @@ static constexpr uint32 SPELL_RIDING_JOURNEYMAN = 33391; // grants riding skill 
 static constexpr uint32 SPELL_RIDING_EXPERT     = 34090; // grants riding skill 225
 static constexpr uint32 SPELL_RIDING_ARTISAN    = 34091; // grants riding skill 300
 
+// AaH (moa.unlock.spell): with the unlock spell, ground mounts (required riding 150 or less)
+// from riding 75 and flying mounts (required riding 225/300) from riding 225.
+static constexpr uint32 UNLOCK_MIN_RIDING       = 75;
+static constexpr uint32 UNLOCK_MAX_GROUND_REQ   = 150;
+static constexpr uint32 UNLOCK_MIN_FLYING       = 225;
+
 class MOAPlayer : public PlayerScript
 {
 public:
@@ -114,7 +121,7 @@ public:
         return learnSkill && learnSkill->skill == SKILL_RIDING;
     }
 
-    static void ApplyMountsToPlayer(Player* player, std::vector<std::pair<uint32, uint32>> const& accountMounts)
+    static uint16 RidingSkill(Player* player)
     {
         uint16 playerRidingSkill = player->GetSkillValue(SKILL_RIDING);
 
@@ -126,6 +133,43 @@ public:
             playerRidingSkill = std::max<uint16>(playerRidingSkill, 150);
         else if (player->HasSpell(SPELL_RIDING_APPRENTICE))
             playerRidingSkill = std::max<uint16>(playerRidingSkill, 75);
+        return playerRidingSkill;
+    }
+
+    static bool HasUnlock(Player* player)
+    {
+        return moa.unlockSpell && player->HasSpell(moa.unlockSpell);
+    }
+
+    // Normal rule: riding skill >= the mount item's required rank. With the unlock spell
+    // (AaH Paragon perk Adaptive Riding): see UNLOCK_* above.
+    static bool CanLearnMount(uint16 ridingSkill, uint32 reqSkill, bool unlocked)
+    {
+        if (ridingSkill >= reqSkill)
+            return true;
+        if (!unlocked || ridingSkill < UNLOCK_MIN_RIDING)
+            return false;
+        return reqSkill <= UNLOCK_MAX_GROUND_REQ || ridingSkill >= UNLOCK_MIN_FLYING;
+    }
+
+    static uint32 RequiredSkill(uint32 spellID)
+    {
+        auto it = s_mountSkillMap.find(spellID);
+        return it != s_mountSkillMap.end() ? it->second : 0;
+    }
+
+    static bool MountAllowed(Player* player, uint32 spellID, uint32 spellTeamId)
+    {
+        if (spellTeamId != uint32(player->GetTeamId()) && spellTeamId != 2)
+            return false;
+        auto classIt = s_mountClassMap.find(spellID);
+        return classIt == s_mountClassMap.end() || player->getClass() == classIt->second;
+    }
+
+    static void ApplyMountsToPlayer(Player* player, std::vector<std::pair<uint32, uint32>> const& accountMounts)
+    {
+        uint16 const playerRidingSkill = RidingSkill(player);
+        bool const unlocked = HasUnlock(player);
 
         uint8 playerClass = player->getClass();
         uint32 playerTeamId = player->GetTeamId();
@@ -144,13 +188,49 @@ public:
             if (it != s_mountSkillMap.end())
                 reqSkill = it->second;
 
-            if (playerRidingSkill >= reqSkill && !player->HasSpell(spellID))
+            if (CanLearnMount(playerRidingSkill, reqSkill, unlocked) && !player->HasSpell(spellID))
                 player->learnSpell(spellID);
         }
     }
 
+    // AaH: the Riding skill went up (any rank, trainer, .learn or .setskill): grant the account
+    // mounts the new skill allows. Not while loading or logging out (SetSkill also runs then).
+    void OnPlayerSetSkill(Player* player, uint32 skillId, uint32 value, uint32 /*max*/, uint32 /*step*/, uint32 newValue) override
+    {
+        if (skillId != SKILL_RIDING || newValue <= value)
+            return;
+        if (!player->IsInWorld() || !player->GetSession() || player->GetSession()->PlayerLogout())
+            return;
+        SyncAccountMounts(player);
+    }
+
+    // AaH: the unlock spell was removed (perk reset). Unlearn the account mounts this
+    // character only had through the unlock; mounts its own riding skill allows stay.
+    static void RemoveUnlockedMounts(Player* player, std::vector<std::pair<uint32, uint32>> const& accountMounts)
+    {
+        if (!player->IsInWorld() || !player->GetSession() || player->GetSession()->PlayerLogout() || HasUnlock(player))
+            return;
+
+        uint16 const playerRidingSkill = RidingSkill(player);
+        uint32 removed = 0;
+        for (auto const& [spellID, spellTeamId] : accountMounts)
+        {
+            if (!MountAllowed(player, spellID, spellTeamId) || !player->HasSpell(spellID))
+                continue;
+            if (CanLearnMount(playerRidingSkill, RequiredSkill(spellID), false))
+                continue;
+            player->RemoveAurasDueToSpell(spellID);   // dismount if riding it
+            player->removeSpell(spellID, SPEC_MASK_ALL, false);
+            ++removed;
+        }
+        if (removed)
+            LOG_INFO("module", "MOA: unlock spell removed from {}: {} account mount(s) unlearned.", player->GetName(), removed);
+    }
+
+    using MountAction = void (*)(Player*, std::vector<std::pair<uint32, uint32>> const&);
+
     // Helper function to sync mounts from DB based on current skill
-    void SyncAccountMounts(Player* player)
+    void SyncAccountMounts(Player* player, MountAction action = &MOAPlayer::ApplyMountsToPlayer)
     {
         uint32 accountId = player->GetSession()->GetAccountId();
 
@@ -159,7 +239,8 @@ public:
             auto cacheIt = s_accountMountCache.find(accountId);
             if (cacheIt != s_accountMountCache.end())
             {
-                ApplyMountsToPlayer(player, cacheIt->second);
+                std::vector<std::pair<uint32, uint32>> const mounts = cacheIt->second;   // copy: learning a mount can add to the cache
+                action(player, mounts);
                 return;
             }
         }
@@ -169,7 +250,7 @@ public:
         s_loginQueryProcessor.AddCallback(
             LoginDatabase.AsyncQuery(
                 Acore::StringFormat("SELECT `spell_id`, `team_id` FROM `mod_mounts_on_account` WHERE `account_id`={};", accountId)
-            ).WithCallback([guid](QueryResult result)
+            ).WithCallback([guid, action](QueryResult result)
             {
                 Player* p = ObjectAccessor::FindConnectedPlayer(guid);
                 if (!p || !result)
@@ -191,7 +272,7 @@ public:
                     s_accountMountCache[accountId] = accountMounts;
                 }
 
-                MOAPlayer::ApplyMountsToPlayer(p, accountMounts);
+                action(p, accountMounts);
             })
         );
     }
@@ -272,12 +353,24 @@ public:
         if (moa.enableLearn)
             CustomLearnSpell(player, spellID);
 
-        // 2. Check if the learned spell is a Riding Skill upgrade. 
-        // If yes, dynamically trigger a sync to grant available account mounts immediately.
-        if (IsRidingSkillSpell(spellID))
-        {
+        // 2. (AaH) Riding upgrades are handled in OnPlayerSetSkill below: riding ranks are a spell
+        // chain, and the core doesn't call this hook when a higher rank supersedes a lower one
+        // (Player::addSpell returns false), so only Apprentice ever arrived here.
+
+        // 3. AaH: the unlock spell (moa.unlock.spell) was learned: grant the unlocked mounts.
+        if (moa.unlockSpell && spellID == moa.unlockSpell)
             SyncAccountMounts(player);
-        }
+    }
+
+    // AaH: the unlock spell was removed (only ever by the module that teaches it, e.g. a
+    // Paragon perk reset; a learned spell isn't touched by logout or aura clean-up).
+    void OnPlayerForgotSpell(Player* player, uint32 spellID) override
+    {
+        if (!moa.unlockSpell || spellID != moa.unlockSpell)
+            return;
+        if (!player->IsInWorld() || !player->GetSession() || player->GetSession()->PlayerLogout())
+            return;
+        SyncAccountMounts(player, &MOAPlayer::RemoveUnlockedMounts);
     }
 };
 
@@ -348,6 +441,7 @@ public:
         moa.enableLearnOnLogin = sConfigMgr->GetOption<bool>("moa.enable.learn.on.login", false);
         moa.enableAccountCache = sConfigMgr->GetOption<bool>("moa.enable.account.cache", true);
         moa.skipBotsOnLogin = sConfigMgr->GetOption<bool>("moa.skip.bots.on.login", true);
+        moa.unlockSpell = sConfigMgr->GetOption<uint32>("moa.unlock.spell", 0);
     }
 };
 

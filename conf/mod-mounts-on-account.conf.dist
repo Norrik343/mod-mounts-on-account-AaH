@@ -72,4 +72,18 @@ moa.enable.account.cache = true
 
 moa.skip.bots.on.login = true
 
+#
+#    moa.unlock.spell
+#        Description: Azeroth at Home addition. ID of a spell that unlocks the account's mounts
+#                     early: a character who knows it gets every account ground mount from
+#                     riding skill 75 and every flying mount from riding skill 225 (instead of
+#                     the mount's own riding requirement). When the spell is removed, the
+#                     mounts the character only had through it are unlearned again.
+#                     The spell is taught by another module (mod-paragon-aah, perk Adaptive
+#                     Riding: 343013), which also sets the mount speeds. Unknown spell = no effect.
+#        Default:     0 - Off
+#
+
+moa.unlock.spell = 0
+
 ########################################
